@@ -17,6 +17,7 @@ using Microsoft.Xna.Framework.Graphics;
 using ClientCore.Extensions;
 using System.Diagnostics;
 using DTAClient.DXGUI.Multiplayer.CnCNet;
+using DTAClient.Domain.Multiplayer.CnCNet;
 using System.Diagnostics;
 
 namespace DTAClient.DXGUI.Multiplayer.GameLobby
@@ -93,6 +94,7 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
         protected EnhancedSoundEffect sndReturnSound;
 
         protected Texture2D[] PingTextures;
+        protected Texture2D[] NegotiationTextures;
 
         protected TopBar TopBar;
 
@@ -141,6 +143,12 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
                 AssetLoader.LoadTexture("ping2.png"),
                 AssetLoader.LoadTexture("ping3.png"),
                 AssetLoader.LoadTexture("ping4.png")
+            };
+
+            NegotiationTextures = new Texture2D[2]
+            {
+                AssetLoader.LoadTexture("negotiating.png"),
+                AssetLoader.LoadTexture("negotiationFailed.png")
             };
 
             InitPlayerOptionDropdowns();
@@ -518,6 +526,24 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
         }
 
         /// <summary>
+        /// Parses the difficulty index sent by the game host as text and applies it.
+        /// </summary>
+        protected void SetDifficultyFromHost(string value) =>
+            SetDifficultyFromHost(Conversions.IntFromString(value, ddDifficulty.SelectedIndex));
+
+        /// <summary>
+        /// Applies the difficulty index sent by the game host, ignoring indexes the drop-down doesn't have.
+        /// </summary>
+        protected void SetDifficultyFromHost(int index)
+        {
+            if (index < 0 || index >= ddDifficulty.Items.Count)
+                return;
+
+            ddDifficulty.SelectedIndex = index;
+            AddNotice(string.Format("The game host has set {0} to {1}".L10N("Client:Main:HostSetOption"), "Difficulty".L10N("Client:Main:DifficultyOptionName"), ddDifficulty.SelectedItem.Text));
+        }
+
+        /// <summary>
         /// Handles the dice rolling command.
         /// </summary>
         /// <param name="dieType">The parameters given for the command by the user.</param>
@@ -743,6 +769,11 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
             ddFilTheater.Disable();
             btnCreateRandomMap.Disable();
 
+            if (ddDifficulty != null)
+                ddDifficulty.Disable();
+            if (lblDifficulty != null)
+                lblDifficulty.Disable();
+
             SetMapLabels();
         }
 
@@ -782,6 +813,11 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
             ReadINIForControl(lblMapSize);
             ReadINIForControl(btnMapSortAlphabetically);
             ReadINIForControl(lblMapTheater);
+
+            if (ddDifficulty != null)
+                ddDifficulty.Enable();
+            if (lblDifficulty != null)
+                lblDifficulty.Enable();
 
             SetMapLabels();
         }
@@ -981,20 +1017,25 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
         protected virtual void GetReadyNotification()
         {
             AddNotice("The host wants to start the game but cannot because not all players are ready!".L10N("Client:Main:GetReadyNotification"));
-            if (!IsHost && !Players.Find(p => p.Name == ProgramConstants.PLAYERNAME).Ready)
+
+            if (!IsHost && FindLocalPlayer()?.Ready == false)
                 sndGetReadySound.Play();
         }
 
         protected virtual void InsufficientPlayersNotification()
         {
-            Debug.Assert(GameModeMap != null, "GameModeMap should not be null");
+            if (GameModeMap == null)
+                return;
+
             AddNotice(string.Format("Unable to launch game: {0} cannot be played with fewer than {1} players".L10N("Client:Main:InsufficientPlayersNotificationV2"),
                 GameModeMap.ToString(), GameModeMap.MinPlayers));
         }
 
         protected virtual void TooManyPlayersNotification()
         {
-            Debug.Assert(GameModeMap != null, "GameModeMap should not be null");
+            if (GameModeMap == null)
+                return;
+
             AddNotice(string.Format("Unable to launch game: {0} cannot be played with more than {1} players.".L10N("Client:Main:TooManyPlayersNotificationV2"),
                 GameModeMap.ToString(), GameModeMap.MaxPlayers));
         }
@@ -1110,6 +1151,14 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
             }
         }
 
+        protected override void UpdateDifficultyDropdown()
+        {
+            base.UpdateDifficultyDropdown();
+
+            if (!IsHost && ddDifficulty != null)
+                ddDifficulty.AllowDropDown = false;
+        }
+
         protected virtual void ClearPingIndicators()
         {
             foreach (XNAClientDropDown dd in ddPlayerNames)
@@ -1119,32 +1168,65 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
             }
         }
 
+        /// <summary>
+        /// Updates the ping indicator for a player.
+        /// </summary>
+        /// <param name="pInfo">The player to update</param>
         protected virtual void UpdatePlayerPingIndicator(PlayerInfo pInfo)
         {
-            XNAClientDropDown ddPlayerName = ddPlayerNames[pInfo.Index];
-            ddPlayerName.Items[0].Texture = GetTextureForPing(pInfo.Ping);
-            if (pInfo.Ping < 0)
-                ddPlayerName.ToolTip.Text = "Ping:".L10N("Client:Main:PlayerInfoPing") + " ? " + "ms".L10N("Client:Main:MillisecondsShort");
-            else
-                ddPlayerName.ToolTip.Text = "Ping:".L10N("Client:Main:PlayerInfoPing") + $" {pInfo.Ping} " + "ms".L10N("Client:Main:MillisecondsShort");
+            UpdatePlayerPingIndicator(pInfo, null, null);
         }
 
-        private Texture2D GetTextureForPing(int ping)
+        /// <summary>
+        /// Updates the ping indicator and tooltip for a player, optionally showing negotiation status.
+        /// </summary>
+        /// <param name="pInfo">The player to update</param>
+        /// <param name="negotiationStatus">Optional negotiation status to override ping display</param>
+        /// <param name="tooltipText">Optional custom tooltip text</param>
+        protected virtual void UpdatePlayerPingIndicator(PlayerInfo pInfo,
+            NegotiationStatus? negotiationStatus = null,
+            string? tooltipText = null)
         {
-            switch (ping)
+            XNAClientDropDown ddPlayerName = ddPlayerNames[pInfo.Index];
+
+            Texture2D texture;
+            if (negotiationStatus.HasValue)
             {
-                case int p when (p > 350):
-                    return PingTextures[4];
-                case int p when (p > 250):
-                    return PingTextures[3];
-                case int p when (p > 100):
-                    return PingTextures[2];
-                case int p when (p >= 0):
-                    return PingTextures[1];
-                default:
-                    return PingTextures[0];
+                texture = negotiationStatus.Value switch
+                {
+                    NegotiationStatus.InProgress => NegotiationTextures[0], // negotiating.png
+                    NegotiationStatus.Failed => NegotiationTextures[1],     // negotiationFailed.png
+                    NegotiationStatus.Succeeded => GetTextureForPing(pInfo.Ping), // Show ping icon on success
+                    _ => GetTextureForPing(pInfo.Ping) // NotStarted or unknown
+                };
             }
+            else
+            {
+                texture = GetTextureForPing(pInfo.Ping);
+            }
+
+            ddPlayerName.Items[0].Texture = texture;
+            ddPlayerName.ToolTip.Text = tooltipText ?? ("Ping:".L10N("Client:Main:PlayerInfoPing") + " " + pInfo.Ping.ToString());
         }
+
+        private Texture2D blankPingTexture;
+
+        /// <summary>
+        /// Replaces a player's ping icon with a transparent placeholder of the same size,
+        /// keeping the player's name aligned with rows that do show a ping icon.
+        /// Used for the local player in V3 dynamic mode, where there is no connection
+        /// to yourself to show a ping for.
+        /// </summary>
+        protected void HidePlayerPingIndicator(PlayerInfo pInfo)
+        {
+            blankPingTexture ??= AssetLoader.CreateTexture(Color.Transparent, PingTextures[0].Width, PingTextures[0].Height);
+
+            XNAClientDropDown ddPlayerName = ddPlayerNames[pInfo.Index];
+            ddPlayerName.Items[0].Texture = blankPingTexture;
+            ddPlayerName.ToolTip.Text = string.Empty;
+        }
+
+        protected virtual Texture2D GetTextureForPing(PingValue ping) => PingQualityVisuals.GetTexture(PingTextures, ping);
 
         protected abstract void BroadcastPlayerOptions();
 

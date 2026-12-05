@@ -40,6 +40,7 @@ namespace DTAClient.DXGUI.Multiplayer
         private const double INACTIVITY_REMOVE_TIME = 10.0;
         private const double GAME_INACTIVITY_REMOVE_TIME = 20.0;
         private const double MESSAGE_ID_EXPIRATION_SECONDS = 60.0;
+        private const int JOIN_CONNECT_TIMEOUT_MS = 5000;
 
         public LANLobby(
             WindowManager windowManager,
@@ -324,19 +325,21 @@ namespace DTAClient.DXGUI.Multiplayer
 
         private void GameCreationWindow_LoadGame(object sender, GameLoadEventArgs e)
         {
-            lanGameLoadingLobby.SetUp(true,
+            if (lanGameLoadingLobby.SetUp(true,
                 new IPEndPoint(IPAddress.Loopback, ProgramConstants.LAN_GAME_LOBBY_PORT),
-                null, e.LoadedGameID);
-
-            lanGameLoadingLobby.Enable();
+                null, e.LoadedGameID))
+            {
+                lanGameLoadingLobby.Enable();
+            }
         }
 
         private void GameCreationWindow_NewGame(object sender, EventArgs e)
         {
-            lanGameLobby.SetUp(true,
-                new IPEndPoint(IPAddress.Loopback, ProgramConstants.LAN_GAME_LOBBY_PORT), null);
-
-            lanGameLobby.Enable();
+            if (lanGameLobby.SetUp(true,
+                new IPEndPoint(IPAddress.Loopback, ProgramConstants.LAN_GAME_LOBBY_PORT), null))
+            {
+                lanGameLobby.Enable();
+            }
         }
 
         private void SetChatColor()
@@ -442,6 +445,9 @@ namespace DTAClient.DXGUI.Multiplayer
                             gameTexture = gameCollection.GameList[gameIndex].Texture;
 
                         user = playerManager.GetOrCreatePlayer(endPoint, name, gameTexture);
+
+                        if (user == null)
+                            return;
                     }
 
                     user.ClearTimeWithoutRefresh();
@@ -534,6 +540,25 @@ namespace DTAClient.DXGUI.Multiplayer
             tbChatInput.Text = string.Empty;
         }
 
+        private static TcpClient ConnectToLANGame(IPAddress address)
+        {
+            var client = new TcpClient(address.AddressFamily);
+
+            try
+            {
+                // Connecting freezes the UI, so give up after 5 seconds instead of waiting for the OS connect timeout of about 20 seconds
+                if (!client.ConnectAsync(address, ProgramConstants.LAN_GAME_LOBBY_PORT).Wait(JOIN_CONNECT_TIMEOUT_MS))
+                    throw new TimeoutException("Timed out connecting to the game host.".L10N("Client:Main:ConnectGameTimedOut"));
+
+                return client;
+            }
+            catch (Exception ex)
+            {
+                client.Close();
+                throw (ex as AggregateException)?.InnerException ?? ex;
+            }
+        }
+
         private void LbGameList_DoubleLeftClick(object sender, EventArgs e)
         {
             if (lbGameList.SelectedIndex < 0 || lbGameList.SelectedIndex >= lbGameList.Items.Count)
@@ -581,7 +606,7 @@ namespace DTAClient.DXGUI.Multiplayer
 
             try
             {
-                var client = new TcpClient(hg.EndPoint.Address.ToString(), ProgramConstants.LAN_GAME_LOBBY_PORT);
+                var client = ConnectToLANGame(hg.EndPoint.Address);
 
                 byte[] buffer;
 

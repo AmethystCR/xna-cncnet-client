@@ -6,7 +6,6 @@ using System.IO;
 using System.Linq;
 
 using ClientCore;
-using ClientCore.Enums;
 using ClientCore.Extensions;
 
 using ClientGUI;
@@ -32,8 +31,6 @@ namespace DTAClient.DXGUI.Campaign
 
         private const int INTERVAL_SCALE = 1800;
         private const string SETTINGS_PATH = "Client/CampaignSettings.ini";
-
-        private static string[] DifficultyNames = new string[] { "Easy", "Medium", "Hard" };
 
         private static string[] DifficultyIniPaths = new string[]
         {
@@ -548,6 +545,8 @@ namespace DTAClient.DXGUI.Campaign
             spawnIniSettings.AddKey("CustomLoadScreen", LoadingScreenController.GetLoadScreenName(mission.Side.ToString()));
 
             spawnIniSettings.AddKey("IsSinglePlayer", "Yes");
+            // Campaign maps may not contain a display name.
+            spawnIniSettings.AddKey("UIMapName", mission.UntranslatedGUIName);
             spawnIniSettings.AddKey("SidebarHack", ClientConfiguration.Instance.SidebarHack.ToString(CultureInfo.InvariantCulture));
             spawnIniSettings.AddKey("Side", mission.Side.ToString(CultureInfo.InvariantCulture));
             spawnIniSettings.AddKey("BuildOffAlly", mission.BuildOffAlly.ToString(CultureInfo.InvariantCulture));
@@ -574,22 +573,14 @@ namespace DTAClient.DXGUI.Campaign
                 dd.ApplySpawnIniCode(spawnIni);
 
             // Apply forced options from GameOptions.ini
+            ApplyCampaignForcedSpawnIniOptions(spawnIni, gameOptionsIni);
 
-            List<string> forcedKeys = gameOptionsIni.GetSectionKeys("CampaignForcedSpawnIniOptions");
-
-            if (forcedKeys != null)
-            {
-                foreach (string key in forcedKeys)
-                {
-                    spawnIni.SetStringValue("Settings", key,
-                        gameOptionsIni.GetStringValue("CampaignForcedSpawnIniOptions", key, String.Empty));
-                }
-            }
+            ReplayManager.PrepareRecording(spawnIni, mission.UntranslatedGUIName);
 
             spawnIni.WriteIniFile();
 
             var difficultyIni = new IniFile(SafePath.CombineFilePath(ProgramConstants.GamePath, DifficultyIniPaths[trbDifficultySelector.Value]));
-            string difficultyName = DifficultyNames[trbDifficultySelector.Value];
+            string difficultyName = ProgramConstants.DIFFICULTY_NAMES[trbDifficultySelector.Value];
 
             if (copyMapsToSpawnmapINI)
             {
@@ -619,6 +610,20 @@ namespace DTAClient.DXGUI.Campaign
             GameProcessLogic.GameProcessExited += GameProcessExited_Callback;
 
             GameProcessLogic.StartGameProcess(WindowManager);
+        }
+
+        public static void ApplyCampaignForcedSpawnIniOptions(IniFile spawnIni, IniFile gameOptionsIni)
+        {
+            List<string> forcedKeys = gameOptionsIni.GetSectionKeys("CampaignForcedSpawnIniOptions");
+
+            if (forcedKeys != null)
+            {
+                foreach (string key in forcedKeys)
+                {
+                    spawnIni.SetStringValue("Settings", key,
+                        gameOptionsIni.GetStringValue("CampaignForcedSpawnIniOptions", key, string.Empty));
+                }
+            }
         }
 
         public static void WriteMissionSectionToSpawnIni(IniFile spawnIni, Mission mission)
@@ -717,6 +722,8 @@ namespace DTAClient.DXGUI.Campaign
 
             CustomMissionHelper.DeleteSupplementalMissionFiles();
 
+            ReplayManager.Prune();
+
             // Logger.Log("GameProcessExited: Updating Discord Presence.");
             discordHandler.UpdatePresence();
 
@@ -751,7 +758,10 @@ namespace DTAClient.DXGUI.Campaign
 
         private void ReadMissionList()
         {
-            ParseBattleIni("INI/Battle.ini");
+            Debug.Assert(AllMissions.Count == 0 && UniqueIDToMissions.Count == 0, "AllMissions and UniqueIDToMissions should be empty when ReadMissionList() is called. We didn't handle reloading missions yet.");
+
+            if (!ClientConfiguration.Instance.IgnoreBattleIni && AllMissions.Count == 0)
+                ParseBattleIni("INI/Battle.ini");
 
             if (AllMissions.Count == 0)
                 ParseBattleIni("INI/" + ClientConfiguration.Instance.BattleFSFileName);

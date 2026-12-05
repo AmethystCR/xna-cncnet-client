@@ -1,5 +1,4 @@
 ﻿using ClientCore;
-using ClientCore.Enums;
 using DTAClient.Online.EventArguments;
 using System;
 using System.Collections.Generic;
@@ -109,6 +108,8 @@ namespace DTAClient.Online
 
         public void AddUser(ChannelUser user)
         {
+            RemoveStaleUser(user.IRCUser.Name);
+
             users.Add(user.IRCUser.Name, user);
             UserAdded?.Invoke(this, new ChannelUserEventArgs(user));
         }
@@ -201,6 +202,15 @@ namespace DTAClient.Online
             }
         }
 
+        /// <summary>
+        /// Removes an entry left behind by a missed PART or NICK, so that the name can be added again.
+        /// </summary>
+        private void RemoveStaleUser(string userName)
+        {
+            if (users.Remove(userName))
+                UserLeft?.Invoke(this, new UserNameEventArgs(userName));
+        }
+
         public void UpdateGameIndexForUser(string userName)
         {
             var user = users.Find(userName);
@@ -214,6 +224,7 @@ namespace DTAClient.Online
             if (user != null)
             {
                 users.Remove(oldUserName);
+                RemoveStaleUser(newUserName);
                 users.Add(newUserName, user);
                 UserNameChanged?.Invoke(this, new UserNameChangedEventArgs(oldUserName, user.IRCUser));
             }
@@ -334,6 +345,17 @@ namespace DTAClient.Online
                 connection.QueueMessage(QueuedMessageType.INSTANT_MESSAGE, priority,
                     string.Format("MODE {0} -k+k {1} {2}", ChannelName, oldPassword, newPassword));
             }
+        }
+
+        /// <summary>
+        /// Changes the channel's user limit.
+        /// </summary>
+        /// <param name="newLimit">The new maximum number of users in the channel.</param>
+        /// <param name="priority">The priority of the message in the send queue.</param>
+        public void ChangeUserLimit(int newLimit, int priority)
+        {
+            connection.QueueMessage(QueuedMessageType.INSTANT_MESSAGE, priority,
+                string.Format("MODE {0} +l {1}", ChannelName, newLimit));
         }
 
         public void Join()

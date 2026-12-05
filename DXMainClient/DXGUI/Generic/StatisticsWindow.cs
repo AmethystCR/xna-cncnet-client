@@ -139,6 +139,7 @@ namespace DTAClient.DXGUI.Generic
             tabControl.AddTab("Game Statistics".L10N("Client:Main:GameStatistic"), UIDesignConstants.BUTTON_WIDTH_133);
             tabControl.AddTab("Total Statistics".L10N("Client:Main:TotalStatistic"), UIDesignConstants.BUTTON_WIDTH_133);
             tabControl.AddTab("Achievement".L10N("Client:Main:Achievement"), UIDesignConstants.BUTTON_WIDTH_133);
+            tabControl.SelectedTabIndex = 0;
             tabControl.SelectedIndexChanged += TabControl_SelectedIndexChanged;
 
             XNALabel lblFilter = new XNALabel(WindowManager);
@@ -686,7 +687,7 @@ namespace DTAClient.DXGUI.Generic
 
         private void TabControl_SelectedIndexChanged(object sender, EventArgs e)
         {
-            if (tabControl.SelectedTab == 1)
+            if (tabControl.SelectedTabIndex == 1)
             {
                 panelGameStatistics.Visible = false;
                 panelGameStatistics.Enabled = false;

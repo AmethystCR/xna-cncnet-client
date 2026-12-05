@@ -38,7 +38,7 @@ namespace DTAClient.Domain.Multiplayer
         public virtual Image ExtractMapPreview(string mapFilePath)
         {
             IniFile mapIni = new IniFile(mapFilePath);
-            string baseFilename = mapIni.FileName.Replace(ProgramConstants.GamePath, "");
+            string baseFilename = mapIni.FilePath.Replace(ProgramConstants.GamePath, "");
 
             List<string> sectionKeys = mapIni.GetSectionKeys("PreviewPack");
 
@@ -209,12 +209,15 @@ namespace DTAClient.Domain.Multiplayer
                     {
                         fixed (Bgr24* destPtr = &workBuffer.Memory.Span[0])
                         {
+                            // destPtr has room for only width pixels, so copy each row's pixel bytes without the stride's padding bytes
+                            int rowByteCount = width * pixelFormatByteCount;
+
                             for (int rowCount = 0; rowCount < height; rowCount++)
                             {
                                 Span<Bgr24> row = imageBuffer.DangerousGetRowSpan(rowCount);
                                 byte* sourcePtr = sourcePtrBase + (strideWidth * rowCount);
 
-                                Buffer.MemoryCopy(sourcePtr, destPtr, strideWidth, strideWidth);
+                                Buffer.MemoryCopy(sourcePtr, destPtr, rowByteCount, rowByteCount);
                                 PixelOperations<Bgr24>.Instance.FromBgr24(configuration, workBuffer.Memory.Span[..width], row);
                             }
                         }

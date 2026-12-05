@@ -1,7 +1,9 @@
 using ClientCore;
+using ClientGUI;
 using DTAClient.Domain;
 using DTAClient.Domain.LAN;
 using DTAClient.Domain.Multiplayer;
+using DTAClient.Domain.Multiplayer.CnCNet;
 using DTAClient.Domain.Multiplayer.LAN;
 using DTAClient.DXGUI.Generic;
 using DTAClient.DXGUI.Multiplayer.GameLobby.CommandHandlers;
@@ -24,10 +26,12 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
 {
     public class LANGameLobby : MultiplayerGameLobby
     {
-        private const int GAME_OPTION_SPECIAL_FLAG_COUNT = 5;
+        private const int GAME_OPTION_SPECIAL_FLAG_COUNT = 6;
 
         private const double DROPOUT_TIMEOUT = 20.0;
         private const double GAME_BROADCAST_INTERVAL = 2.0;
+
+        private const int HANDSHAKE_TIMEOUT_MS = 10000;
 
         private const string CHAT_COMMAND = "GLCHAT";
         private const string RETURN_COMMAND = "RETURN";
@@ -109,6 +113,7 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
         private TcpClient client;
         private volatile bool leaving;
         private int sessionId;
+        private readonly LANHandshakeLimiter handshakeLimiter = new LANHandshakeLimiter();
 
         private IPEndPoint hostEndPoint;
         private LANColor[] chatColors;
@@ -137,9 +142,12 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
             PostInitialize();
         }
 
-        public void SetUp(bool isHost,
+        public bool SetUp(bool isHost,
             IPEndPoint hostEndPoint, TcpClient client)
         {
+            if (isHost && !StartHosting())
+                return false;
+
             leaving = false;
             sessionId++;
             Refresh(isHost);
@@ -151,9 +159,6 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
                 RandomSeed = random.Next();
                 Thread thread = new Thread(ListenForClients);
                 thread.Start();
-
-                this.client = new TcpClient();
-                this.client.Connect("127.0.0.1", ProgramConstants.LAN_GAME_LOBBY_PORT);
 
                 byte[] buffer = encoding.GetBytes(PLAYER_JOIN_COMMAND +
                     ProgramConstants.LAN_DATA_SEPARATOR + ProgramConstants.PLAYERNAME);
@@ -178,6 +183,7 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
                 CopyPlayerDataToUI();
 
             WindowManager.SelectedControl = tbChatInput;
+            return true;
         }
 
         public void PostJoin()
@@ -190,11 +196,31 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
 
         #region Server code
 
+        private bool StartHosting()
+        {
+            try
+            {
+                listener = new TcpListener(IPAddress.Any, ProgramConstants.LAN_GAME_LOBBY_PORT);
+                listener.Start();
+
+                this.client = new TcpClient();
+                this.client.Connect("127.0.0.1", ProgramConstants.LAN_GAME_LOBBY_PORT);
+                return true;
+            }
+            catch (SocketException ex)
+            {
+                Logger.Log("Failed to start hosting the LAN game lobby: " + ex.ToString());
+                listener?.Stop();
+                this.client?.Close();
+                XNAMessageBox.Show(WindowManager, "Error".L10N("Client:Main:Error"),
+                    string.Format("Unable to host the game because TCP port {0} could not be opened. It may already be in use by another program.".L10N("Client:Main:LANListenerStartFailed"),
+                    ProgramConstants.LAN_GAME_LOBBY_PORT));
+                return false;
+            }
+        }
+
         private void ListenForClients()
         {
-            listener = new TcpListener(IPAddress.Any, ProgramConstants.LAN_GAME_LOBBY_PORT);
-            listener.Start();
-
             while (true)
             {
                 TcpClient client;
@@ -225,17 +251,38 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
                     continue;
                 }
 
+                if (!handshakeLimiter.TryBegin())
+                {
+                    Logger.Log("Dropping client because there are too many pending connections.");
+                    client.Close();
+                    continue;
+                }
+
                 LANPlayerInfo lpInfo = new LANPlayerInfo(encoding);
                 lpInfo.SetClient(client);
 
-                Thread thread = new Thread(new ParameterizedThreadStart(HandleClientConnection));
-                thread.Start(lpInfo);
+                Thread thread = new Thread(() =>
+                {
+                    try
+                    {
+                        HandleClientConnection(lpInfo);
+                    }
+                    finally
+                    {
+                        handshakeLimiter.End();
+                    }
+                });
+
+                thread.IsBackground = true;
+                thread.Start();
             }
         }
 
         private void HandleClientConnection(object clientInfo)
         {
             var lpInfo = (LANPlayerInfo)clientInfo;
+
+            lpInfo.TcpClient.ReceiveTimeout = HANDSHAKE_TIMEOUT_MS;
 
             byte[] message = new byte[1024];
 
@@ -270,11 +317,15 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
 
                 string name = parts[1].Trim();
 
-                if (parts[0] == "JOIN" && !string.IsNullOrEmpty(name))
+                if (parts[0] == "JOIN" && NameValidator.IsValidLANPlayerName(name))
                 {
                     lpInfo.Name = name;
 
+                    // Remove the read timeout set when the client was waiting for JOIN. Now that players have joined, they might be silent for much longer.
+                    lpInfo.TcpClient.ReceiveTimeout = 0;
+
                     AddCallback(new Action<LANPlayerInfo>(AddPlayer), lpInfo);
+
                     return;
                 }
 
@@ -289,9 +340,15 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
         {
             if (Players.Find(p => p.Name == lpInfo.Name) != null ||
                 Players.Count >= MAX_PLAYER_COUNT || Locked)
+            {
+                lpInfo.TcpClient.Close();
                 return;
+            }
 
             Players.Add(lpInfo);
+
+            while (Players.Count + AIPlayers.Count > MAX_PLAYER_COUNT && AIPlayers.Count > 0)
+                AIPlayers.RemoveAt(AIPlayers.Count - 1);
 
             if (IsHost && Players.Count == 1)
                 Players[0].Ready = true;
@@ -427,6 +484,20 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
                         }
                     }
 
+                    if (overMessage.Length > ProgramConstants.LAN_MAX_MESSAGE_BUFFER_LENGTH)
+                    {
+                        Logger.Log("The server sent an oversized message. Server address: " + hostEndPoint.Address.ToString());
+                        overMessage = string.Empty;
+
+                        AddCallback(() =>
+                        {
+                            if (sessionId == mySessionId)
+                                LeaveGame();
+                        });
+
+                        break;
+                    }
+
                     foreach (string cmd in commands)
                     {
                         string capturedCmd = cmd;
@@ -498,8 +569,12 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
             if (player == null || Map == null || GameMode == null)
                 return;
             string side = "";
-            if (ddPlayerSides.Length > Players.IndexOf(player))
-                side = (string)ddPlayerSides[Players.IndexOf(player)].SelectedItem.Tag;
+            int playerIndex = Players.IndexOf(player);
+            if (playerIndex > -1 && playerIndex < ddPlayerSides.Length &&
+                ddPlayerSides[playerIndex].SelectedItem != null)
+            {
+                side = (string)ddPlayerSides[playerIndex].SelectedItem.Tag;
+            }
             string currentState = ProgramConstants.IsInGame ? "In Game" : "In Lobby"; // not UI strings
 
             discordHandler.UpdatePresence(
@@ -633,6 +708,7 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
             sb.Append(GameMode?.Name ?? string.Empty);
             sb.Append(FrameSendRate);
             sb.Append(Convert.ToInt32(RemoveStartingLocations));
+            sb.Append(ddDifficulty?.SelectedIndex ?? -1);
 
             BroadcastMessage(sb.ToString());
         }
@@ -820,6 +896,8 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
             sb.Append(Convert.ToInt32(Locked));
             sb.Append(0); // IsLoadedGame
             sb.Append(Map?.SHA1);
+            sb.Append(ddDifficulty?.SelectedIndex ?? -1);
+
 
             GameBroadcast?.Invoke(this, new GameBroadcastEventArgs(sb.ToString()));
         }
@@ -954,7 +1032,7 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
 
             int playerCount = parts.Length / 8;
 
-            if (parts.Length != playerCount * 8)
+            if (parts.Length != playerCount * 8 || playerCount > MAX_PLAYER_COUNT)
                 return;
 
             PlayerInfo localPlayer = FindLocalPlayer();
@@ -986,6 +1064,12 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
                     return;
 
                 if (team < 0 || team > 4)
+                    return;
+
+                if (!NameValidator.IsValidLANPlayerName(name) && aiLevel < 0)
+                    return;
+
+                if (!IPAddress.TryParse(ipAddress, out _))
                     return;
 
                 if (ipAddress == "127.0.0.1")
@@ -1130,6 +1214,11 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
                     AddNotice(string.Format("The game host has set {0} to {1}".L10N("Client:Main:HostSetOption"), ddName, dd.SelectedItem.Text));
                 }
             }
+
+            if (GameMode != null && GameMode.UseDifficultyDropDown == true && ddDifficulty != null)
+            {
+                SetDifficultyFromHost(parts[parts.Length - (GAME_OPTION_SPECIAL_FLAG_COUNT - 5)]);
+            }
         }
 
         private void GameHost_HandleReadyRequest(string sender, string autoReady)
@@ -1152,8 +1241,14 @@ namespace DTAClient.DXGUI.Multiplayer.GameLobby
             if (UniqueGameID < 0)
                 return;
 
+            if (GameModeMap == null)
+            {
+                AddNotice("The game host has started the game, but you don't have the selected map. Unable to launch the game.".L10N("Client:Main:LaunchFailedMapMissing"), Color.Red);
+                return;
+            }
+
             CopyPlayerDataToUI();
-            StartGame();
+            StartGameOrShowError();
         }
 
         private void HandlePing()
