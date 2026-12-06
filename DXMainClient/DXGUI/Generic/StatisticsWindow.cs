@@ -696,7 +696,7 @@ namespace DTAClient.DXGUI.Generic
                 panelAchStatistics.Visible = false;
                 panelAchStatistics.Enabled = false;
             }
-            else if (tabControl.SelectedTab == 2)
+            else if (tabControl.SelectedTabIndex == 2)
             {
                 panelGameStatistics.Visible = false;
                 panelGameStatistics.Enabled = false;
